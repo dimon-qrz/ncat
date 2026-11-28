@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>CatCam Live — Няня для кота</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     :root {
       --bg: #0b0f17;
@@ -406,6 +406,7 @@
 
     function setStatus(text, type = "") {
       const pill = $("statusPill");
+      if (!pill) return;
       pill.textContent = text;
       pill.className = "status-pill" + (type ? ` ${type}` : "");
     }
@@ -435,6 +436,17 @@
         }
       } catch (_) {}
       return trimmed;
+    }
+
+    async function ensurePeerLoaded() {
+      if (typeof window.Peer !== "undefined") return true;
+      return new Promise((resolve) => {
+        const s = document.createElement("script");
+        s.src = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js";
+        s.onload = () => resolve(typeof window.Peer !== "undefined");
+        s.onerror = () => resolve(false);
+        document.head.appendChild(s);
+      });
     }
 
     async function initBatteryMonitor() {
@@ -577,8 +589,8 @@
       try {
         await track.applyConstraints({ advanced: [{ torch: enabled }] });
         state.torchOn = enabled;
-        \$("btnHostTorch").textContent = `🔦 Ліхтарик: ${enabled ? "УВІМК" : "ВИМК"}`;
-        \$("btnHostTorch").classList.toggle("active-mode", enabled);
+        $("btnHostTorch").textContent = `🔦 Ліхтарик: ${enabled ? "УВІМК" : "ВИМК"}`;
+        $("btnHostTorch").classList.toggle("active-mode", enabled);
         setLog(enabled ? "ліхтарик увімкнено" : "ліхтарик вимкнено");
         broadcastTelemetry();
       } catch (_) {
@@ -593,11 +605,18 @@
         return;
       }
 
+      const peerReady = await ensurePeerLoaded();
+      if (!peerReady) {
+        setStatus("Не завантажився модуль PeerJS", "err");
+        setLog("перевірте інтернет або блокувальник реклами");
+        return;
+      }
+
       setStatus("Запуск камери...", "");
       try {
         const stream = await captureMedia($("cameraSelect").value, $("micSelect").value);
         state.localStream = stream;
-        \$("localVideo").srcObject = stream;
+        $("localVideo").srcObject = stream;
         await refreshDevices();
         await requestWakeLock();
       } catch (err) {
@@ -607,17 +626,22 @@
       }
 
       state.roomId = state.roomId || generateRoomId();
+      const shareUrl = buildRoomUrl(state.roomId);
+      try {
+        window.history.replaceState({}, "", shareUrl);
+      } catch (_) {}
+
       initHostPeer(state.roomId);
 
-      \$("shareSection").classList.remove("hidden");
-      \$("roomLinkInput").value = buildRoomUrl(state.roomId);
+      $("shareSection").classList.remove("hidden");
+      $("roomLinkInput").value = shareUrl;
 
-      \$("btnStartHost").disabled = true;
-      \$("btnStopHost").disabled = false;
-      \$("btnHostMuteMic").disabled = false;
-      \$("btnHostMuteViewerAudio").disabled = false;
-      \$("btnHostTorch").disabled = false;
-      \$("btnBlackout").disabled = false;
+      $("btnStartHost").disabled = true;
+      $("btnStopHost").disabled = false;
+      $("btnHostMuteMic").disabled = false;
+      $("btnHostMuteViewerAudio").disabled = false;
+      $("btnHostTorch").disabled = false;
+      $("btnBlackout").disabled = false;
       setLog("кімната створена, очікування глядачів");
     }
 
@@ -625,12 +649,16 @@
       if (state.peer) {
         try { state.peer.destroy(); } catch (_) {}
       }
-      const peer = new Peer(roomId, RTC_CONFIG);
+      const peer = new window.Peer(roomId, RTC_CONFIG);
       state.peer = peer;
 
       peer.on("open", (id) => {
         state.roomId = id;
-        \$("roomLinkInput").value = buildRoomUrl(id);
+        const shareUrl = buildRoomUrl(id);
+        $("roomLinkInput").value = shareUrl;
+        try {
+          window.history.replaceState({}, "", shareUrl);
+        } catch (_) {}
         setStatus(`В ефірі • ID: ${id}`, "live");
         setLog("онлайн і готовий до підключень");
       });
@@ -703,7 +731,7 @@
 
     function updateViewerCount() {
       const count = Math.max(state.activeCalls.size, state.dataConns.size);
-      \$("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${count}`;
+      $("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${count}`;
     }
 
     function stopHost() {
@@ -721,13 +749,13 @@
         state.peer = null;
       }
       releaseWakeLock();
-      \$("localVideo").srcObject = null;
-      \$("btnStartHost").disabled = false;
-      \$("btnStopHost").disabled = true;
-      \$("btnHostMuteMic").disabled = true;
-      \$("btnHostMuteViewerAudio").disabled = true;
-      \$("btnHostTorch").disabled = true;
-      \$("btnBlackout").disabled = true;
+      $("localVideo").srcObject = null;
+      $("btnStartHost").disabled = false;
+      $("btnStopHost").disabled = true;
+      $("btnHostMuteMic").disabled = true;
+      $("btnHostMuteViewerAudio").disabled = true;
+      $("btnHostTorch").disabled = true;
+      $("btnBlackout").disabled = true;
       updateViewerCount();
       setStatus("Зупинено", "");
       setLog("трансляцію завершено");
@@ -754,16 +782,23 @@
     }
 
     async function joinRoom() {
-      const roomId = extractRoomId(\$("viewerRoomInput").value);
+      const roomId = extractRoomId($("viewerRoomInput").value);
       if (!roomId) {
         alert("Введіть ID кімнати або посилання.");
         return;
       }
 
+      const peerReady = await ensurePeerLoaded();
+      if (!peerReady) {
+        setStatus("Не завантажився модуль PeerJS", "err");
+        $("viewerConnInfo").textContent = "З'єднання: модуль PeerJS заблокований або не завантажився";
+        return;
+      }
+
       leaveRoom(false);
       setStatus(`Підключення до ${roomId}...`, "");
-      \$("viewerConnInfo").textContent = "З'єднання: встановлення...";
-      \$("btnLeaveRoom").disabled = false;
+      $("viewerConnInfo").textContent = "З'єднання: встановлення...";
+      $("btnLeaveRoom").disabled = false;
 
       let outgoingStream = new MediaStream();
       try {
@@ -772,13 +807,13 @@
       } catch (_) {}
       state.viewerTalkStream = outgoingStream;
 
-      const peer = new Peer(undefined, RTC_CONFIG);
+      const peer = new window.Peer(undefined, RTC_CONFIG);
       state.peer = peer;
 
       clearTimeout(state.joinTimeoutTimer);
       state.joinTimeoutTimer = setTimeout(() => {
-        if (\$("viewerConnInfo").textContent.includes("встановлення")) {
-          \$("viewerConnInfo").textContent = "З'єднання: довго встановлюється (перевірте, чи камера в ефірі, або мережу/NAT)";
+        if ($("viewerConnInfo").textContent.includes("встановлення")) {
+          $("viewerConnInfo").textContent = "З'єднання: довго встановлюється (перевірте, чи камера в ефірі, або мережу/NAT)";
         }
       }, 8000);
 
@@ -793,9 +828,9 @@
         conn.on("data", (data) => {
           if (!data || !data.type) return;
           if (data.type === "telemetry") {
-            \$("viewerBatteryInfo").textContent = `🔋 Батарея камери: ${data.battery}`;
+            $("viewerBatteryInfo").textContent = `🔋 Батарея камери: ${data.battery}`;
             state.torchOn = Boolean(data.torch);
-            \$("btnRemoteTorch").classList.toggle("active-mode", state.torchOn);
+            $("btnRemoteTorch").classList.toggle("active-mode", state.torchOn);
           }
         });
 
@@ -805,7 +840,7 @@
         if (call && call.peerConnection) {
           call.peerConnection.oniceconnectionstatechange = () => {
             const st = call.peerConnection.iceConnectionState;
-            \$("viewerConnInfo").textContent = `З'єднання: ICE ${st}`;
+            $("viewerConnInfo").textContent = `З'єднання: ICE ${st}`;
             if (st === "failed" || st === "disconnected") {
               setStatus("Проблема з мережевим потоком", "err");
             }
@@ -814,10 +849,10 @@
 
         call.on("stream", (remoteStream) => {
           clearTimeout(state.joinTimeoutTimer);
-          const vid = \$("remoteVideo");
+          const vid = $("remoteVideo");
           vid.srcObject = null;
           vid.srcObject = remoteStream;
-          vid.volume = Number(\$("viewerVolume").value);
+          vid.volume = Number($("viewerVolume").value);
           vid.muted = !state.viewerAudioEnabled;
 
           const playPromise = vid.play();
@@ -829,38 +864,38 @@
           }
 
           setStatus("Підключено до трансляції", "live");
-          \$("viewerConnInfo").textContent = "З'єднання: активне";
-          \$("btnLeaveRoom").disabled = false;
-          \$("btnViewerToggleAudio").disabled = false;
-          \$("btnViewerTalk").disabled = false;
-          \$("btnRemoteTorch").disabled = false;
-          \$("btnNightBoost").disabled = false;
-          \$("btnToggleMotion").disabled = false;
-          \$("btnSoundBell").disabled = false;
-          \$("btnSoundKitty").disabled = false;
+          $("viewerConnInfo").textContent = "З'єднання: активне";
+          $("btnLeaveRoom").disabled = false;
+          $("btnViewerToggleAudio").disabled = false;
+          $("btnViewerTalk").disabled = false;
+          $("btnRemoteTorch").disabled = false;
+          $("btnNightBoost").disabled = false;
+          $("btnToggleMotion").disabled = false;
+          $("btnSoundBell").disabled = false;
+          $("btnSoundKitty").disabled = false;
         });
 
         call.on("close", () => leaveRoom(true));
         call.on("error", (err) => {
           clearTimeout(state.joinTimeoutTimer);
           setStatus("Помилка відеопотоку", "err");
-          \$("viewerConnInfo").textContent = `З'єднання: помилка потоку (${err.message || err.type || "error"})`;
+          $("viewerConnInfo").textContent = `З'єднання: помилка потоку (${err.message || err.type || "error"})`;
         });
       });
 
       peer.on("error", (err) => {
         clearTimeout(state.joinTimeoutTimer);
         setStatus("Помилка підключення", "err");
-        \$("viewerConnInfo").textContent = `З'єднання: помилка (${err.type || "невідома"})`;
+        $("viewerConnInfo").textContent = `З'єднання: помилка (${err.type || "невідома"})`;
       });
     }
 
     function leaveRoom(resetStatus = true) {
       clearTimeout(state.joinTimeoutTimer);
       state.motionEnabled = false;
-      \$("btnToggleMotion").textContent = "🕵️ Детектор руху: ВИМК";
-      \$("btnToggleMotion").classList.remove("active-mode");
-      \$("motionBadge").classList.remove("show");
+      $("btnToggleMotion").textContent = "🕵️ Детектор руху: ВИМК";
+      $("btnToggleMotion").classList.remove("active-mode");
+      $("motionBadge").classList.remove("show");
 
       if (state.viewerTalkStream) {
         state.viewerTalkStream.getTracks().forEach((t) => t.stop());
@@ -875,4 +910,216 @@
         state.viewerDataConn = null;
       }
       if (state.peer && state.mode === "viewer") {
-        try { state.peer.destroy();
+        try { state.peer.destroy(); } catch (_) {}
+        state.peer = null;
+      }
+      $("remoteVideo").srcObject = null;
+      $("viewerBatteryInfo").textContent = "🔋 Батарея камери: —";
+      $("btnLeaveRoom").disabled = true;
+      $("btnViewerToggleAudio").disabled = true;
+      $("btnViewerTalk").disabled = true;
+      $("btnRemoteTorch").disabled = true;
+      $("btnNightBoost").disabled = true;
+      $("btnToggleMotion").disabled = true;
+      $("btnSoundBell").disabled = true;
+      $("btnSoundKitty").disabled = true;
+      state.viewerTalking = false;
+      $("btnViewerTalk").textContent = "🗣 Говорити з котом: ВИМК";
+      $("btnViewerTalk").classList.remove("active-mode");
+      if (resetStatus) {
+        setStatus("Відключено", "");
+        $("viewerConnInfo").textContent = "З'єднання: не підключено";
+      }
+    }
+
+    function motionLoop() {
+      if (!state.motionEnabled) return;
+      const vid = $("remoteVideo");
+      const canvas = $("motionCanvas");
+      if (vid.readyState >= 2) {
+        const w = 80;
+        const h = 45;
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(vid, 0, 0, w, h);
+        const frame = ctx.getImageData(0, 0, w, h).data;
+
+        if (state.prevFrame) {
+          let diffSum = 0;
+          const pixels = w * h;
+          for (let i = 0; i < frame.length; i += 4) {
+            const lumaNow = (frame[i] + frame[i + 1] + frame[i + 2]) / 3;
+            const lumaPrev = (state.prevFrame[i] + state.prevFrame[i + 1] + state.prevFrame[i + 2]) / 3;
+            diffSum += Math.abs(lumaNow - lumaPrev);
+          }
+          const avgDiff = diffSum / pixels;
+          const threshold = 92 - Number($("motionSensitivity").value);
+          const now = Date.now();
+          if (avgDiff > threshold && now - state.lastMotionAlert > 1500) {
+            state.lastMotionAlert = now;
+            $("motionBadge").classList.add("show");
+            playChimeSound("bell");
+            setTimeout(() => $("motionBadge").classList.remove("show"), 1800);
+          }
+        }
+        state.prevFrame = new Uint8ClampedArray(frame);
+      }
+      requestAnimationFrame(motionLoop);
+    }
+
+    $("btnModeHost").addEventListener("click", () => switchMode("host"));
+    $("btnModeViewer").addEventListener("click", () => switchMode("viewer"));
+    $("btnStartHost").addEventListener("click", startHost);
+    $("btnStopHost").addEventListener("click", stopHost);
+
+    $("cameraSelect").addEventListener("change", async () => {
+      if (!state.localStream) return;
+      setLog("перемикання камери...");
+      const next = await captureMedia($("cameraSelect").value, $("micSelect").value);
+      await replaceStreamTracks(next);
+      setLog("камеру перемкнено");
+    });
+
+    $("micSelect").addEventListener("change", async () => {
+      if (!state.localStream) return;
+      setLog("перемикання мікрофона...");
+      const next = await captureMedia($("cameraSelect").value, $("micSelect").value);
+      await replaceStreamTracks(next);
+      setLog("мікрофон перемкнено");
+    });
+
+    $("btnHostMuteMic").addEventListener("click", () => {
+      state.micEnabled = !state.micEnabled;
+      if (state.localStream) {
+        state.localStream.getAudioTracks().forEach((t) => { t.enabled = state.micEnabled; });
+      }
+      $("btnHostMuteMic").textContent = `🎙 Мікрофон камери: ${state.micEnabled ? "УВІМК" : "ВИМК"}`;
+      $("btnHostMuteMic").classList.toggle("active-mode", !state.micEnabled);
+    });
+
+    $("btnHostMuteViewerAudio").addEventListener("click", () => {
+      state.hostViewerAudioEnabled = !state.hostViewerAudioEnabled;
+      document.querySelectorAll("audio[data-peer-id]").forEach((el) => {
+        el.muted = !state.hostViewerAudioEnabled;
+      });
+      $("btnHostMuteViewerAudio").textContent = `🔊 Голос глядачів: ${state.hostViewerAudioEnabled ? "УВІМК" : "ВИМК"}`;
+      $("btnHostMuteViewerAudio").classList.toggle("active-mode", !state.hostViewerAudioEnabled);
+    });
+
+    $("btnHostTorch").addEventListener("click", () => setTorch(!state.torchOn));
+
+    $("btnBlackout").addEventListener("click", async () => {
+      $("blackoutOverlay").classList.add("active");
+      try {
+        if (document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen();
+        }
+      } catch (_) {}
+    });
+
+    $("blackoutOverlay").addEventListener("dblclick", async () => {
+      $("blackoutOverlay").classList.remove("active");
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+        }
+      } catch (_) {}
+    });
+
+    $("btnCopyLink").addEventListener("click", async () => {
+      const val = $("roomLinkInput").value;
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        $("btnCopyLink").textContent = "Скопійовано!";
+        setTimeout(() => { $("btnCopyLink").textContent = "Копіювати посилання"; }, 1800);
+      } catch (_) {
+        $("roomLinkInput").select();
+        document.execCommand("copy");
+      }
+    });
+
+    $("btnJoinRoom").addEventListener("click", joinRoom);
+    $("btnLeaveRoom").addEventListener("click", () => leaveRoom(true));
+
+    $("btnViewerToggleAudio").addEventListener("click", () => {
+      state.viewerAudioEnabled = !state.viewerAudioEnabled;
+      const vid = $("remoteVideo");
+      vid.muted = !state.viewerAudioEnabled;
+      if (state.viewerAudioEnabled) {
+        vid.play().catch(() => {});
+      }
+      $("btnViewerToggleAudio").textContent = `🔊 Звук трансляції: ${state.viewerAudioEnabled ? "УВІМК" : "ВИМК"}`;
+      $("btnViewerToggleAudio").classList.toggle("active-mode", !state.viewerAudioEnabled);
+    });
+
+    $("viewerVolume").addEventListener("input", () => {
+      $("remoteVideo").volume = Number($("viewerVolume").value);
+    });
+
+    $("btnViewerTalk").addEventListener("click", () => {
+      if (!state.viewerTalkStream) return;
+      const tracks = state.viewerTalkStream.getAudioTracks();
+      if (!tracks.length) {
+        alert("Мікрофон на вашому пристрої недоступний.");
+        return;
+      }
+      state.viewerTalking = !state.viewerTalking;
+      tracks.forEach((t) => { t.enabled = state.viewerTalking; });
+      $("btnViewerTalk").textContent = `🗣 Говорити з котом: ${state.viewerTalking ? "УВІМК" : "ВИМК"}`;
+      $("btnViewerTalk").classList.toggle("active-mode", state.viewerTalking);
+    });
+
+    $("btnRemoteTorch").addEventListener("click", () => {
+      if (state.viewerDataConn && state.viewerDataConn.open) {
+        state.viewerDataConn.send({ type: "set-torch", value: !state.torchOn });
+      }
+    });
+
+    $("btnNightBoost").addEventListener("click", () => {
+      state.nightBoost = !state.nightBoost;
+      $("remoteVideo").classList.toggle("night-boost", state.nightBoost);
+      $("btnNightBoost").textContent = `🌙 Нічне підсилення: ${state.nightBoost ? "УВІМК" : "ВИМК"}`;
+      $("btnNightBoost").classList.toggle("active-mode", state.nightBoost);
+    });
+
+    $("motionSensitivity").addEventListener("input", () => {
+      $("motionSensVal").textContent = $("motionSensitivity").value;
+    });
+
+    $("btnToggleMotion").addEventListener("click", () => {
+      state.motionEnabled = !state.motionEnabled;
+      state.prevFrame = null;
+      $("btnToggleMotion").textContent = `🕵️ Детектор руху: ${state.motionEnabled ? "УВІМК" : "ВИМК"}`;
+      $("btnToggleMotion").classList.toggle("active-mode", state.motionEnabled);
+      if (state.motionEnabled) motionLoop();
+    });
+
+    $("btnSoundBell").addEventListener("click", () => {
+      if (state.viewerDataConn && state.viewerDataConn.open) {
+        state.viewerDataConn.send({ type: "play-sound", sound: "bell" });
+      }
+    });
+
+    $("btnSoundKitty").addEventListener("click", () => {
+      if (state.viewerDataConn && state.viewerDataConn.open) {
+        state.viewerDataConn.send({ type: "play-sound", sound: "kitty" });
+      }
+    });
+
+    initBatteryMonitor();
+    refreshDevices();
+
+    const params = new URLSearchParams(window.location.search);
+    const initialRoom = params.get("room");
+    if (initialRoom) {
+      $("viewerRoomInput").value = initialRoom;
+      switchMode("viewer");
+      joinRoom();
+    } else {
+      switchMode("host");
+    }
+  </script>
+</body>
+</html>
