@@ -525,7 +525,6 @@
       } catch (_) {}
     }
 
-    // Патч для стабільнішого відеопотоку на мобільних мережах
     async function captureMedia(camId, micId) {
       const videoConstraint = camId
         ? {
@@ -670,6 +669,28 @@
       updateViewerCount();
     }
 
+    function updateViewerCount() {
+      let liveCount = 0;
+      state.dataConns.forEach((conn, id) => {
+        if (conn && conn.open) {
+          liveCount += 1;
+        } else if (!state.activeCalls.has(id)) {
+          state.dataConns.delete(id);
+        }
+      });
+      state.activeCalls.forEach((call, id) => {
+        const conn = state.dataConns.get(id);
+        if (!conn || !conn.open) {
+          if (call && call.open) {
+            liveCount += 1;
+          } else {
+            state.activeCalls.delete(id);
+          }
+        }
+      });
+      $("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${liveCount}`;
+    }
+
     function initHostPeer(roomId) {
       if (state.peer) {
         try { state.peer.destroy(); } catch (_) {}
@@ -690,9 +711,9 @@
         const viewerId = conn.peer;
         cleanupHostViewer(viewerId);
         state.dataConns.set(viewerId, conn);
-        updateViewerCount();
 
         conn.on("open", () => {
+          updateViewerCount();
           conn.send({ type: "telemetry", battery: state.batteryText, torch: state.torchOn });
         });
 
@@ -742,17 +763,15 @@
       });
 
       peer.on("error", (err) => {
-        if (err && err.type === "peer-unavailable") {
-          setLog("один із глядачів відключився під час з'єднання");
+        const msg = (err && err.message) ? err.message : "";
+        if ((err && err.type === "peer-unavailable") || msg.includes("Could not connect to peer")) {
+          setLog("один із глядачів відключився або недоступний");
+          updateViewerCount();
           return;
         }
         setStatus(`Помилка зв'язку: ${err.type || "peer"}`, "err");
-        setLog(err.message || "збій сигнального з'єднання");
+        setLog(msg || "збій сигнального з'єднання");
       });
-    }
-
-    function updateViewerCount() {
-      $("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${state.dataConns.size}`;
     }
 
     function stopHost() {
