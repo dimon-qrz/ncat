@@ -371,7 +371,6 @@
         iceServers: [
           { urls: "stun:stun.l.google.com:19302" },
           { urls: "stun:stun1.l.google.com:19302" },
-          { urls: "stun:stun2.l.google.com:19302" },
           { urls: "stun:stun.cloudflare.com:3478" }
         ]
       }
@@ -526,10 +525,21 @@
       } catch (_) {}
     }
 
+    // Патч для стабільнішого відеопотоку на мобільних мережах
     async function captureMedia(camId, micId) {
       const videoConstraint = camId
-        ? { deviceId: { exact: camId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-        : { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } };
+        ? {
+            deviceId: { exact: camId },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 15, max: 20 }
+          }
+        : {
+            facingMode: "environment",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 15, max: 20 }
+          };
 
       const audioConstraint = micId
         ? { deviceId: { exact: micId }, echoCancellation: true, noiseSuppression: true }
@@ -617,6 +627,7 @@
         const stream = await captureMedia($("cameraSelect").value, $("micSelect").value);
         state.localStream = stream;
         $("localVideo").srcObject = stream;
+        $("localVideo").play().catch(() => {});
         await refreshDevices();
         await requestWakeLock();
       } catch (err) {
@@ -627,9 +638,7 @@
 
       state.roomId = state.roomId || generateRoomId();
       const shareUrl = buildRoomUrl(state.roomId);
-      try {
-        window.history.replaceState({}, "", shareUrl);
-      } catch (_) {}
+      try { window.history.replaceState({}, "", shareUrl); } catch (_) {}
 
       initHostPeer(state.roomId);
 
@@ -645,6 +654,22 @@
       setLog("кімната створена, очікування глядачів");
     }
 
+    function cleanupHostViewer(peerId) {
+      const call = state.activeCalls.get(peerId);
+      if (call) {
+        try { call.close(); } catch (_) {}
+        state.activeCalls.delete(peerId);
+      }
+      const conn = state.dataConns.get(peerId);
+      if (conn) {
+        try { conn.close(); } catch (_) {}
+        state.dataConns.delete(peerId);
+      }
+      const el = document.querySelector(`audio[data-peer-id="${peerId}"]`);
+      if (el) el.remove();
+      updateViewerCount();
+    }
+
     function initHostPeer(roomId) {
       if (state.peer) {
         try { state.peer.destroy(); } catch (_) {}
@@ -656,61 +681,54 @@
         state.roomId = id;
         const shareUrl = buildRoomUrl(id);
         $("roomLinkInput").value = shareUrl;
-        try {
-          window.history.replaceState({}, "", shareUrl);
-        } catch (_) {}
+        try { window.history.replaceState({}, "", shareUrl); } catch (_) {}
         setStatus(`В ефірі • ID: ${id}`, "live");
         setLog("онлайн і готовий до підключень");
       });
 
       peer.on("connection", (conn) => {
-        state.dataConns.set(conn.peer, conn);
+        const viewerId = conn.peer;
+        cleanupHostViewer(viewerId);
+        state.dataConns.set(viewerId, conn);
         updateViewerCount();
+
         conn.on("open", () => {
           conn.send({ type: "telemetry", battery: state.batteryText, torch: state.torchOn });
         });
+
         conn.on("data", async (data) => {
           if (!data || !data.type) return;
-          if (data.type === "set-torch") {
+          if (data.type === "watch-request") {
+            if (!state.localStream) return;
+            setLog("відправка відеопотоку глядачу...");
+            const outCall = peer.call(viewerId, state.localStream);
+            if (!outCall) return;
+            state.activeCalls.set(viewerId, outCall);
+            updateViewerCount();
+
+            outCall.on("stream", (viewerAudioStream) => {
+              const old = document.querySelector(`audio[data-peer-id="${viewerId}"]`);
+              if (old) old.remove();
+              const audioEl = document.createElement("audio");
+              audioEl.autoplay = true;
+              audioEl.muted = !state.hostViewerAudioEnabled;
+              audioEl.srcObject = viewerAudioStream;
+              audioEl.dataset.peerId = viewerId;
+              document.body.appendChild(audioEl);
+              audioEl.play().catch(() => {});
+            });
+
+            outCall.on("close", () => cleanupHostViewer(viewerId));
+            outCall.on("error", () => cleanupHostViewer(viewerId));
+          } else if (data.type === "set-torch") {
             await setTorch(Boolean(data.value));
           } else if (data.type === "play-sound") {
             playChimeSound(data.sound);
           }
         });
-        conn.on("close", () => {
-          state.dataConns.delete(conn.peer);
-          updateViewerCount();
-        });
-      });
 
-      peer.on("call", (call) => {
-        if (!state.localStream) return;
-        call.answer(state.localStream);
-        state.activeCalls.set(call.peer, call);
-        updateViewerCount();
-
-        if (call.peerConnection) {
-          call.peerConnection.oniceconnectionstatechange = () => {
-            setLog(`ICE глядача: ${call.peerConnection.iceConnectionState}`);
-          };
-        }
-
-        call.on("stream", (remoteStream) => {
-          const audioEl = document.createElement("audio");
-          audioEl.autoplay = true;
-          audioEl.muted = !state.hostViewerAudioEnabled;
-          audioEl.srcObject = remoteStream;
-          audioEl.dataset.peerId = call.peer;
-          document.body.appendChild(audioEl);
-          audioEl.play().catch(() => {});
-        });
-
-        call.on("close", () => {
-          state.activeCalls.delete(call.peer);
-          const el = document.querySelector(`audio[data-peer-id="${call.peer}"]`);
-          if (el) el.remove();
-          updateViewerCount();
-        });
+        conn.on("close", () => cleanupHostViewer(viewerId));
+        conn.on("error", () => cleanupHostViewer(viewerId));
       });
 
       peer.on("disconnected", () => {
@@ -724,14 +742,17 @@
       });
 
       peer.on("error", (err) => {
+        if (err && err.type === "peer-unavailable") {
+          setLog("один із глядачів відключився під час з'єднання");
+          return;
+        }
         setStatus(`Помилка зв'язку: ${err.type || "peer"}`, "err");
         setLog(err.message || "збій сигнального з'єднання");
       });
     }
 
     function updateViewerCount() {
-      const count = Math.max(state.activeCalls.size, state.dataConns.size);
-      $("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${count}`;
+      $("hostViewersInfo").textContent = `👥 Глядачів у кімнаті: ${state.dataConns.size}`;
     }
 
     function stopHost() {
@@ -781,6 +802,36 @@
       } catch (_) {}
     }
 
+    function attachRemoteStream(remoteStream) {
+      clearTimeout(state.joinTimeoutTimer);
+      const vid = $("remoteVideo");
+      vid.srcObject = null;
+      vid.srcObject = remoteStream;
+      vid.volume = Number($("viewerVolume").value);
+      vid.muted = !state.viewerAudioEnabled;
+
+      const playPromise = vid.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          vid.muted = true;
+          state.viewerAudioEnabled = false;
+          $("btnViewerToggleAudio").textContent = "🔊 Звук трансляції: ВИМК (натисніть щоб увімкнути)";
+          vid.play().catch(() => {});
+        });
+      }
+
+      setStatus("Підключено до трансляції", "live");
+      $("viewerConnInfo").textContent = "З'єднання: активне (відео отримано)";
+      $("btnLeaveRoom").disabled = false;
+      $("btnViewerToggleAudio").disabled = false;
+      $("btnViewerTalk").disabled = false;
+      $("btnRemoteTorch").disabled = false;
+      $("btnNightBoost").disabled = false;
+      $("btnToggleMotion").disabled = false;
+      $("btnSoundBell").disabled = false;
+      $("btnSoundKitty").disabled = false;
+    }
+
     async function joinRoom() {
       const roomId = extractRoomId($("viewerRoomInput").value);
       if (!roomId) {
@@ -791,13 +842,13 @@
       const peerReady = await ensurePeerLoaded();
       if (!peerReady) {
         setStatus("Не завантажився модуль PeerJS", "err");
-        $("viewerConnInfo").textContent = "З'єднання: модуль PeerJS заблокований або не завантажився";
+        $("viewerConnInfo").textContent = "З'єднання: модуль PeerJS заблокований";
         return;
       }
 
       leaveRoom(false);
       setStatus(`Підключення до ${roomId}...`, "");
-      $("viewerConnInfo").textContent = "З'єднання: встановлення...";
+      $("viewerConnInfo").textContent = "З'єднання: пошук камери...";
       $("btnLeaveRoom").disabled = false;
 
       let outgoingStream = new MediaStream();
@@ -812,17 +863,45 @@
 
       clearTimeout(state.joinTimeoutTimer);
       state.joinTimeoutTimer = setTimeout(() => {
-        if ($("viewerConnInfo").textContent.includes("встановлення")) {
-          $("viewerConnInfo").textContent = "З'єднання: довго встановлюється (перевірте, чи камера в ефірі, або мережу/NAT)";
+        if ($("viewerConnInfo").textContent.includes("пошук") || $("viewerConnInfo").textContent.includes("запит")) {
+          $("viewerConnInfo").textContent = "З'єднання: відео ще не надійшло (перевірте ICE або мережу)";
         }
-      }, 8000);
+      }, 9000);
+
+      peer.on("call", (incomingCall) => {
+        state.viewerCall = incomingCall;
+        incomingCall.answer(outgoingStream);
+
+        incomingCall.on("stream", (remoteStream) => {
+          attachRemoteStream(remoteStream);
+        });
+
+        if (incomingCall.peerConnection) {
+          incomingCall.peerConnection.ontrack = (ev) => {
+            if (ev.streams && ev.streams[0]) {
+              attachRemoteStream(ev.streams[0]);
+            }
+          };
+          incomingCall.peerConnection.oniceconnectionstatechange = () => {
+            const st = incomingCall.peerConnection.iceConnectionState;
+            $("viewerConnInfo").textContent = `З'єднання: ICE ${st}`;
+          };
+        }
+
+        incomingCall.on("close", () => leaveRoom(true));
+        incomingCall.on("error", (err) => {
+          setStatus("Помилка відеопотоку", "err");
+          $("viewerConnInfo").textContent = `З'єднання: помилка потоку (${err.message || "error"})`;
+        });
+      });
 
       peer.on("open", () => {
         const conn = peer.connect(roomId, { reliable: true });
         state.viewerDataConn = conn;
 
         conn.on("open", () => {
-          conn.send({ type: "hello" });
+          $("viewerConnInfo").textContent = "З'єднання: канал відкрито, запит відео...";
+          conn.send({ type: "watch-request" });
         });
 
         conn.on("data", (data) => {
@@ -834,59 +913,13 @@
           }
         });
 
-        const call = peer.call(roomId, outgoingStream);
-        state.viewerCall = call;
-
-        if (call && call.peerConnection) {
-          call.peerConnection.oniceconnectionstatechange = () => {
-            const st = call.peerConnection.iceConnectionState;
-            $("viewerConnInfo").textContent = `З'єднання: ICE ${st}`;
-            if (st === "failed" || st === "disconnected") {
-              setStatus("Проблема з мережевим потоком", "err");
-            }
-          };
-        }
-
-        call.on("stream", (remoteStream) => {
-          clearTimeout(state.joinTimeoutTimer);
-          const vid = $("remoteVideo");
-          vid.srcObject = null;
-          vid.srcObject = remoteStream;
-          vid.volume = Number($("viewerVolume").value);
-          vid.muted = !state.viewerAudioEnabled;
-
-          const playPromise = vid.play();
-          if (playPromise && typeof playPromise.catch === "function") {
-            playPromise.catch(() => {
-              vid.muted = true;
-              vid.play().catch(() => {});
-            });
-          }
-
-          setStatus("Підключено до трансляції", "live");
-          $("viewerConnInfo").textContent = "З'єднання: активне";
-          $("btnLeaveRoom").disabled = false;
-          $("btnViewerToggleAudio").disabled = false;
-          $("btnViewerTalk").disabled = false;
-          $("btnRemoteTorch").disabled = false;
-          $("btnNightBoost").disabled = false;
-          $("btnToggleMotion").disabled = false;
-          $("btnSoundBell").disabled = false;
-          $("btnSoundKitty").disabled = false;
-        });
-
-        call.on("close", () => leaveRoom(true));
-        call.on("error", (err) => {
-          clearTimeout(state.joinTimeoutTimer);
-          setStatus("Помилка відеопотоку", "err");
-          $("viewerConnInfo").textContent = `З'єднання: помилка потоку (${err.message || err.type || "error"})`;
-        });
+        conn.on("close", () => leaveRoom(true));
       });
 
       peer.on("error", (err) => {
         clearTimeout(state.joinTimeoutTimer);
         setStatus("Помилка підключення", "err");
-        $("viewerConnInfo").textContent = `З'єднання: помилка (${err.type || "невідома"})`;
+        $("viewerConnInfo").textContent = `З'єднання: ${err.type === "peer-unavailable" ? "кімнату не знайдено або ефір зупинено" : err.type}`;
       });
     }
 
@@ -1105,6 +1138,12 @@
     $("btnSoundKitty").addEventListener("click", () => {
       if (state.viewerDataConn && state.viewerDataConn.open) {
         state.viewerDataConn.send({ type: "play-sound", sound: "kitty" });
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      if (state.peer) {
+        try { state.peer.destroy(); } catch (_) {}
       }
     });
 
